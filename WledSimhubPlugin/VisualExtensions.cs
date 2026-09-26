@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.ComponentModel;
@@ -23,6 +24,7 @@ namespace WledSimHubPlugin
 
     public class LedStripPreview : FrameworkElement
     {
+        private static readonly Dictionary<string, Brush> _brushCache = new Dictionary<string, Brush>(16);
         private Brush _idleBrush = Brushes.Black;
 
         public static readonly DependencyProperty TotalLedCountProperty =
@@ -107,7 +109,9 @@ namespace WledSimHubPlugin
 
         private static Brush MakeBrush(string hex)
         {
-            try { var b = new SolidColorBrush((Color)ColorConverter.ConvertFromString(hex ?? "#000000")); b.Freeze(); return b; }
+            if (hex == null) hex = "#000000";
+            if (_brushCache.TryGetValue(hex, out var cached)) return cached;
+            try { var b = new SolidColorBrush((Color)ColorConverter.ConvertFromString(hex)); b.Freeze(); _brushCache[hex] = b; return b; }
             catch { return Brushes.Transparent; }
         }
     }

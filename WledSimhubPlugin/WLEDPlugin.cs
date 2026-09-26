@@ -25,13 +25,14 @@ namespace WledSimHubPlugin
         public PluginManager PluginManager { get; set; }
         public WledSettings Settings { get; private set; }
 
-        private static readonly HttpClient _httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
+        private static readonly HttpClient _httpClient = new HttpClient { Timeout = TimeSpan.FromMilliseconds(500) };
         private static readonly UdpClient _udpClient = new UdpClient();
         private static readonly Regex _propRegex = new Regex(@"\[(.*?)\]", RegexOptions.Compiled);
         private static readonly DataTable _dt = new DataTable();
 
         private Thread _renderThread;
         private bool _isRunning = false;
+        private volatile bool _isDisposed = false;
         private long _lastLogicMs = 0;
         private long _isGameActive = 0;
         private const int SIMHUB_THROTTLE_MS = 100;
@@ -71,6 +72,7 @@ namespace WledSimHubPlugin
             public double TargetValue;
             public string CachedComPortSource;
             public string CachedRawPort = "";
+            public int HttpPending = 0;
 
             public DeviceEngine(WledDevice config) { DeviceConfig = config; }
 
@@ -138,6 +140,7 @@ namespace WledSimHubPlugin
 
         public void End(PluginManager p)
         {
+            _isDisposed = true;
             _isRunning = false;
             _renderThread?.Join(500);
             lock (_engineLock) { foreach (var e in _engines) e.Close(); }
@@ -186,11 +189,16 @@ namespace WledSimHubPlugin
                 _lastDetectedGame = currentGame;
                 if (Settings.SwitchMode == AutoSwitchMode.Automatic)
                 {
-                    string currentCar = (isRunning && p.GetPropertyValue("DataCorePlugin.GameData.NewData.CarModel") != null) ? p.GetPropertyValue("DataCorePlugin.GameData.NewData.CarModel").ToString() : "";
+                    var carModelProp = isRunning ? p.GetPropertyValue("DataCorePlugin.GameData.NewData.CarModel") : null;
+                    string currentCar = carModelProp != null ? carModelProp.ToString() : "";
                     var matchedProfile = Settings.Profiles.FirstOrDefault(prof => prof.Game == currentGame && prof.Car == currentCar && !string.IsNullOrWhiteSpace(currentCar)) ?? Settings.Profiles.FirstOrDefault(prof => prof.Game == currentGame) ?? Settings.Profiles.FirstOrDefault(prof => prof.Game == "Any game");
                     if (matchedProfile != null && Settings.SelectedProfileId != matchedProfile.ProfileId)
                     {
-                        System.Windows.Application.Current.Dispatcher.InvokeAsync(() => { Settings.SelectedProfileId = matchedProfile.ProfileId; });
+                        System.Windows.Application.Current?.Dispatcher.InvokeAsync(() =>
+                        {
+                            if (_isDisposed) return;
+                            Settings.SelectedProfileId = matchedProfile.ProfileId;
+                        });
                     }
                 }
             }
@@ -198,9 +206,11 @@ namespace WledSimHubPlugin
             if (!isRunning)
             {
                 lock (_engineLock) { foreach (var e in _engines) e.TargetRule = null; }
+                var profilesSnap = Settings.Profiles.ToList();
                 System.Windows.Application.Current?.Dispatcher.InvokeAsync(() =>
                 {
-                    foreach (var profile in Settings.Profiles)
+                    if (_isDisposed) return;
+                    foreach (var profile in profilesSnap)
                         foreach (var drs in profile.DeviceRuleSets)
                             foreach (var rule in drs.Rules)
                                 if (rule.IsCurrentlyFiring) rule.IsCurrentlyFiring = false;
@@ -255,6 +265,7 @@ namespace WledSimHubPlugin
                 var dispatchCopy = new Dictionary<string, PixelRule>(_firingSnapshot);
                 System.Windows.Application.Current?.Dispatcher.InvokeAsync(() =>
                 {
+                    if (_isDisposed) return;
                     var activeProf = Settings.ActiveProfile;
                     if (activeProf == null) return;
                     foreach (var drs in activeProf.DeviceRuleSets)
@@ -519,8 +530,14 @@ namespace WledSimHubPlugin
 
             if (engine.DeviceConfig.ConnectionMethod == ConnectionType.Network && !string.IsNullOrEmpty(engine.DeviceConfig.WledIp))
             {
+                if (Interlocked.CompareExchange(ref engine.HttpPending, 1, 0) != 0) return;
                 string ip = engine.DeviceConfig.WledIp;
-                Task.Run(async () => { try { using (var content = new StringContent(json, Encoding.UTF8, "application/json")) using (await _httpClient.PostAsync($"http://{ip}/json/state", content)) { } } catch { } });
+                Task.Run(async () =>
+                {
+                    try { using (var content = new StringContent(json, Encoding.UTF8, "application/json")) using (await _httpClient.PostAsync($"http://{ip}/json/state", content)) { } }
+                    catch { }
+                    finally { Interlocked.Exchange(ref engine.HttpPending, 0); }
+                });
             }
             else if (engine.DeviceConfig.ConnectionMethod == ConnectionType.Serial)
             {
