@@ -22,7 +22,9 @@ namespace WledSimHubPlugin
         private PixelRule _draggedItem;
         private Point _startPoint;
         public ObservableCollection<string> FilteredProperties { get; set; }
-        private List<string> allProperties;
+        private List<string> allProperties = new List<string>();
+        private DateTime _propertiesLoadedAt = DateTime.MinValue;
+        private static readonly TimeSpan PropertyRefreshInterval = TimeSpan.FromSeconds(5);
 
         private DispatcherTimer _searchDebounce;
         private DispatcherTimer _autocompleteDebounce;
@@ -39,8 +41,7 @@ namespace WledSimHubPlugin
             this.DataContext = plugin.Settings;
             FilteredProperties = new ObservableCollection<string>();
             PropertyListBox.ItemsSource = FilteredProperties;
-            allProperties = new List<string>(plugin.PluginManager.GetAllPropertiesNames());
-            UpdateSearch("");
+            RefreshPropertyList(force: true);
 
             RefreshComPorts();
 
@@ -49,7 +50,10 @@ namespace WledSimHubPlugin
             _autocompleteDebounce = new DispatcherTimer(DispatcherPriority.Input, Dispatcher) { Interval = TimeSpan.FromMilliseconds(120) };
             _autocompleteDebounce.Tick += (s, e) => { _autocompleteDebounce.Stop(); if (_pendingAutocompleteBox != null) HandleAutocomplete(_pendingAutocompleteBox); };
 
-            SearchBox.GotFocus += (s, e) => { if (SearchBox.Text == "Search properties...") SearchBox.Text = ""; };
+            SearchBox.GotFocus += (s, e) => { RefreshPropertyList(); if (SearchBox.Text == "Search properties...") SearchBox.Text = ""; };
+            // Game plugins publish many properties only once a game is running, and SimHub
+            // updates add new ones, so re-read the list whenever the panel is shown again.
+            IsVisibleChanged += (s, e) => { if (IsVisible) RefreshPropertyList(); };
             SearchBox.LostFocus += (s, e) => { if (string.IsNullOrWhiteSpace(SearchBox.Text)) SearchBox.Text = "Search properties..."; };
             NewRuleNameBox.GotFocus += (s, e) => { if (NewRuleNameBox.Text == "My Custom Rule") NewRuleNameBox.Text = ""; };
         }
@@ -124,6 +128,24 @@ namespace WledSimHubPlugin
             _searchDebounce.Stop();
             _searchDebounce.Start();
         }
+        private void RefreshPropertyList(bool force = false)
+        {
+            if (!force && DateTime.UtcNow - _propertiesLoadedAt < PropertyRefreshInterval) return;
+            try
+            {
+                allProperties = Plugin.PluginManager.GetAllPropertiesNames()
+                    .Where(n => !string.IsNullOrEmpty(n))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                _propertiesLoadedAt = DateTime.UtcNow;
+            }
+            catch { return; }
+
+            string q = SearchBox == null || SearchBox.Text == "Search properties..." ? "" : SearchBox.Text;
+            UpdateSearch(q);
+        }
+
         private void UpdateSearch(string q) { FilteredProperties.Clear(); foreach (var m in (string.IsNullOrWhiteSpace(q) ? allProperties.Take(50) : allProperties.Where(p => p.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0).Take(50))) FilteredProperties.Add(m); }
 
         private void InsertProperty_Click(object sender, RoutedEventArgs e)
@@ -329,6 +351,7 @@ namespace WledSimHubPlugin
             if (bracketStart == -1) { PropertyPopup.IsOpen = false; return; }
 
             string partial = text.Substring(bracketStart + 1, caret - bracketStart - 1);
+            RefreshPropertyList();
             var matches = allProperties
                 .Where(p => p.IndexOf(partial, StringComparison.OrdinalIgnoreCase) >= 0)
                 .Take(50)

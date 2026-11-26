@@ -238,6 +238,20 @@ namespace WledSimHubPlugin
         public string FormulaSyntaxStatusColor => FormulaSyntaxStatus.StartsWith("✅") ? "#1DD383" : FormulaSyntaxStatus.StartsWith("❌") ? "#CF6679" : "#FFB74D";
 
         public bool ShouldSerializeIsCurrentlyFiring() => false;
+
+        // Properties referenced by Formula/ValueFormula that SimHub does not currently publish.
+        // Set by the plugin while a game is running; never saved.
+        private string _missingProperties = "";
+        public string MissingProperties
+        {
+            get => _missingProperties;
+            set { _missingProperties = value ?? ""; OnPropertyChanged(); OnPropertyChanged(nameof(HasMissingProperties)); OnPropertyChanged(nameof(MissingPropertiesText)); }
+        }
+        public bool HasMissingProperties => !string.IsNullOrEmpty(_missingProperties);
+        public string MissingPropertiesText => HasMissingProperties ? "⚠️ Unknown in this game (read as 0): " + _missingProperties : "";
+        public bool ShouldSerializeMissingProperties() => false;
+        public bool ShouldSerializeHasMissingProperties() => false;
+        public bool ShouldSerializeMissingPropertiesText() => false;
         public bool ShouldSerializeFormulaSyntaxStatus() => false;
         public bool ShouldSerializeFormulaSyntaxStatusColor() => false;
 
