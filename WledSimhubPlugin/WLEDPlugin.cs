@@ -16,6 +16,7 @@ using System.Linq;
 using System.IO.Ports;
 using System.Collections.Generic;
 using System.Globalization;
+using System.Runtime.InteropServices;
 
 namespace WledSimHubPlugin
 {
@@ -31,19 +32,25 @@ namespace WledSimHubPlugin
         private static readonly DataTable _dt = new DataTable();
 
         private Thread _renderThread;
-        private bool _isRunning = false;
+        private volatile bool _isRunning = false;
+        private readonly ManualResetEventSlim _wakeSignal = new ManualResetEventSlim(false);
+        private const int IDLE_FRAME_MS = 250;
         private volatile bool _isDisposed = false;
         private long _lastLogicMs = 0;
         private long _isGameActive = 0;
         private const int SIMHUB_THROTTLE_MS = 100;
-        private string _lastDetectedGame = "FORCE_INIT";
+        private string _lastDetectedGameCarKey = "FORCE_INIT";
 
         // UI Test Control
-        private string _testDeviceId = "";
+        private volatile string _testDeviceId = "";
         private readonly byte[] _testColor = new byte[3];
         private static readonly byte[] _black = new byte[3];
         private readonly Dictionary<string, PixelRule> _firingSnapshot = new Dictionary<string, PixelRule>();
         private readonly Dictionary<string, PixelRule> _prevFiringSnapshot = new Dictionary<string, PixelRule>();
+
+        // Unknown-property check (e.g. properties a game stopped reporting after a SimHub update)
+        private const int PROPERTY_CHECK_MS = 2000;
+        private long _lastPropertyCheckMs = 0;
 
         private class DeviceEngine
         {
@@ -134,7 +141,7 @@ namespace WledSimHubPlugin
                     }
 
             _isRunning = true;
-            _renderThread = new Thread(RenderLoop) { IsBackground = true, Priority = ThreadPriority.Highest };
+            _renderThread = new Thread(RenderLoop) { IsBackground = true, Priority = ThreadPriority.AboveNormal, Name = "WLED Render" };
             _renderThread.Start();
         }
 
@@ -142,6 +149,7 @@ namespace WledSimHubPlugin
         {
             _isDisposed = true;
             _isRunning = false;
+            _wakeSignal.Set();
             _renderThread?.Join(500);
             lock (_engineLock) { foreach (var e in _engines) e.Close(); }
             SaveSettings();
@@ -174,6 +182,7 @@ namespace WledSimHubPlugin
             if (targetDevice == null) return;
             _testColor[0] = r; _testColor[1] = g; _testColor[2] = b;
             _testDeviceId = targetDevice.DeviceId;
+            _wakeSignal.Set();
         }
 
         public void StopTest() => _testDeviceId = "";
@@ -181,17 +190,20 @@ namespace WledSimHubPlugin
         public void DataUpdate(PluginManager p, ref GameData data)
         {
             bool isRunning = data.GameRunning;
-            Interlocked.Exchange(ref _isGameActive, isRunning ? 1 : 0);
+            if (Interlocked.Exchange(ref _isGameActive, isRunning ? 1 : 0) == 0 && isRunning) _wakeSignal.Set();
 
             string currentGame = (isRunning && !string.IsNullOrWhiteSpace(data.GameName)) ? data.GameName : "Any game";
-            if (currentGame != _lastDetectedGame)
+            // Read the car straight from GameData: it is cheaper than a property lookup and
+            // does not depend on a property path. It is often empty for the first frames of a
+            // session, so the game+car key changes again once it arrives and we re-match.
+            string currentCar = isRunning ? (data.NewData?.CarModel ?? "") : "";
+            string gameCarKey = currentGame + "\u0001" + currentCar;
+            if (gameCarKey != _lastDetectedGameCarKey)
             {
-                _lastDetectedGame = currentGame;
+                _lastDetectedGameCarKey = gameCarKey;
                 if (Settings.SwitchMode == AutoSwitchMode.Automatic)
                 {
-                    var carModelProp = isRunning ? p.GetPropertyValue("DataCorePlugin.GameData.NewData.CarModel") : null;
-                    string currentCar = carModelProp != null ? carModelProp.ToString() : "";
-                    var matchedProfile = Settings.Profiles.FirstOrDefault(prof => prof.Game == currentGame && prof.Car == currentCar && !string.IsNullOrWhiteSpace(currentCar)) ?? Settings.Profiles.FirstOrDefault(prof => prof.Game == currentGame) ?? Settings.Profiles.FirstOrDefault(prof => prof.Game == "Any game");
+                    var matchedProfile = FindBestProfile(Settings.Profiles.ToList(), currentGame, currentCar);
                     if (matchedProfile != null && Settings.SelectedProfileId != matchedProfile.ProfileId)
                     {
                         System.Windows.Application.Current?.Dispatcher.InvokeAsync(() =>
@@ -221,6 +233,12 @@ namespace WledSimHubPlugin
             long currentMs = DateTimeOffset.Now.ToUnixTimeMilliseconds();
             if (currentMs - _lastLogicMs < SIMHUB_THROTTLE_MS) return;
             _lastLogicMs = currentMs;
+
+            if (currentMs - _lastPropertyCheckMs >= PROPERTY_CHECK_MS)
+            {
+                _lastPropertyCheckMs = currentMs;
+                CheckForMissingProperties(p);
+            }
 
             _firingSnapshot.Clear();
             lock (_engineLock)
@@ -278,6 +296,86 @@ namespace WledSimHubPlugin
             }
         }
 
+        // Profiles store the game/car as typed by the user (e.g. "Assetto Corsa Competizione")
+        // while SimHub reports an internal code (e.g. "AssettoCorsaCompetizione"), so compare
+        // case-insensitively and ignore spaces and punctuation.
+        private static string NormalizeName(string s)
+        {
+            if (string.IsNullOrWhiteSpace(s)) return "";
+            var sb = new StringBuilder(s.Length);
+            foreach (char c in s) if (char.IsLetterOrDigit(c)) sb.Append(char.ToLowerInvariant(c));
+            return sb.ToString();
+        }
+
+        private static bool IsAnyGame(WledProfile prof)
+            => string.IsNullOrWhiteSpace(prof.Game) || NormalizeName(prof.Game) == "anygame";
+
+        internal static WledProfile FindBestProfile(IList<WledProfile> profiles, string game, string car)
+        {
+            string g = NormalizeName(game);
+            string c = NormalizeName(car);
+            bool gameKnown = g != "" && g != "anygame";
+
+            WledProfile byGameAndCar = null, byGame = null, byCarAnyGame = null, anyGame = null;
+            foreach (var prof in profiles)
+            {
+                bool hasCar = !string.IsNullOrWhiteSpace(prof.Car);
+                bool carMatch = hasCar && c != "" && NormalizeName(prof.Car) == c;
+                if (gameKnown && !IsAnyGame(prof) && NormalizeName(prof.Game) == g)
+                {
+                    if (carMatch) { if (byGameAndCar == null) byGameAndCar = prof; }
+                    else if (!hasCar && byGame == null) byGame = prof;
+                }
+                else if (IsAnyGame(prof))
+                {
+                    if (carMatch) { if (byCarAnyGame == null) byCarAnyGame = prof; }
+                    else if (!hasCar && anyGame == null) anyGame = prof;
+                }
+            }
+            return byGameAndCar ?? byGame ?? byCarAnyGame ?? anyGame;
+        }
+
+        // A property SimHub does not know resolves to 0, so a rule that uses it just never
+        // fires. Flag those rules in the UI so the user can see why.
+        private void CheckForMissingProperties(PluginManager p)
+        {
+            var activeProf = Settings.ActiveProfile;
+            if (activeProf == null) return;
+
+            HashSet<string> known;
+            try { known = new HashSet<string>(p.GetAllPropertiesNames(), StringComparer.OrdinalIgnoreCase); }
+            catch { return; }
+            if (known.Count == 0) return;
+
+            var updates = new List<KeyValuePair<PixelRule, string>>();
+            foreach (var drs in activeProf.DeviceRuleSets.ToList())
+                foreach (var rule in drs.Rules.ToList())
+                {
+                    var missing = new List<string>();
+                    CollectMissing(rule.Formula, known, missing);
+                    if (rule.IsValueAnimation) CollectMissing(rule.ValueFormula, known, missing);
+                    string text = string.Join(", ", missing);
+                    if (text != rule.MissingProperties) updates.Add(new KeyValuePair<PixelRule, string>(rule, text));
+                }
+
+            if (updates.Count == 0) return;
+            System.Windows.Application.Current?.Dispatcher.InvokeAsync(() =>
+            {
+                if (_isDisposed) return;
+                foreach (var u in updates) u.Key.MissingProperties = u.Value;
+            }, System.Windows.Threading.DispatcherPriority.Background);
+        }
+
+        private static void CollectMissing(string formula, HashSet<string> known, List<string> missing)
+        {
+            if (string.IsNullOrWhiteSpace(formula)) return;
+            foreach (Match m in _propRegex.Matches(formula))
+            {
+                string name = m.Groups[1].Value.Trim();
+                if (name.Length > 0 && !known.Contains(name) && !missing.Contains(name)) missing.Add(name);
+            }
+        }
+
         private string SubstituteProperties(PluginManager p, string formula)
             => _propRegex.Replace(formula, m =>
             {
@@ -301,28 +399,88 @@ namespace WledSimHubPlugin
 
         private void RenderLoop()
         {
+            const double targetFrameTimeMs = 16.666;
             Stopwatch sw = new Stopwatch();
-            double targetFrameTimeMs = 16.666;
+            IntPtr frameTimer = CreateFrameTimer();
 
-            while (_isRunning)
+            try
             {
-                sw.Restart();
-                long currentMs = DateTimeOffset.Now.ToUnixTimeMilliseconds();
-                bool isGame = Interlocked.Read(ref _isGameActive) == 1;
-
-                lock (_engineLock)
+                while (_isRunning)
                 {
-                    foreach (var engine in _engines)
-                    {
-                        ProcessEngine(engine, currentMs, isGame);
-                    }
-                }
+                    sw.Restart();
+                    long currentMs = DateTimeOffset.Now.ToUnixTimeMilliseconds();
+                    bool isGame = Interlocked.Read(ref _isGameActive) == 1;
 
-                double elapsed = sw.Elapsed.TotalMilliseconds;
-                double remainingMs = targetFrameTimeMs - elapsed;
-                if (remainingMs > 2.0) { Thread.Sleep((int)(remainingMs - 2.0)); }
-                SpinWait.SpinUntil(() => sw.Elapsed.TotalMilliseconds >= targetFrameTimeMs);
+                    lock (_engineLock)
+                    {
+                        foreach (var engine in _engines)
+                        {
+                            ProcessEngine(engine, currentMs, isGame);
+                        }
+                    }
+
+                    // Nothing to animate: no game running and no device under test.
+                    // Keep ticking slowly so devices still get switched off and serial
+                    // ports still get closed, and wake immediately when work arrives.
+                    if (!isGame && string.IsNullOrEmpty(_testDeviceId))
+                    {
+                        _wakeSignal.Reset();
+                        // Re-check after Reset so a wake that raced with it is not lost.
+                        if (Interlocked.Read(ref _isGameActive) == 0 && string.IsNullOrEmpty(_testDeviceId))
+                            _wakeSignal.Wait(IDLE_FRAME_MS);
+                        continue;
+                    }
+
+                    double remainingMs = targetFrameTimeMs - sw.Elapsed.TotalMilliseconds;
+                    if (remainingMs > 0.5) WaitFrame(frameTimer, remainingMs);
+                }
             }
+            finally
+            {
+                if (frameTimer != IntPtr.Zero) CloseHandle(frameTimer);
+            }
+        }
+
+        // --- LOW-CPU FRAME PACING ---
+        // A high-resolution waitable timer (Windows 10 1803+) sleeps with ~0.5 ms accuracy
+        // without spinning. If it is unavailable we fall back to Thread.Sleep, which may
+        // overshoot on systems running the default 15.6 ms timer resolution.
+        private const uint CREATE_WAITABLE_TIMER_HIGH_RESOLUTION = 0x00000002;
+        private const uint TIMER_ALL_ACCESS = 0x1F0003;
+        private const uint INFINITE = 0xFFFFFFFF;
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr CreateWaitableTimerExW(IntPtr lpTimerAttributes, IntPtr lpTimerName, uint dwFlags, uint dwDesiredAccess);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetWaitableTimer(IntPtr hTimer, ref long lpDueTime, int lPeriod, IntPtr pfnCompletionRoutine, IntPtr lpArgToCompletionRoutine, [MarshalAs(UnmanagedType.Bool)] bool fResume);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool CloseHandle(IntPtr hObject);
+
+        private static IntPtr CreateFrameTimer()
+        {
+            try { return CreateWaitableTimerExW(IntPtr.Zero, IntPtr.Zero, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS); }
+            catch { return IntPtr.Zero; }
+        }
+
+        private static void WaitFrame(IntPtr frameTimer, double ms)
+        {
+            if (frameTimer != IntPtr.Zero)
+            {
+                long dueTime = -(long)(ms * 10000.0); // negative = relative, in 100 ns units
+                if (SetWaitableTimer(frameTimer, ref dueTime, 0, IntPtr.Zero, IntPtr.Zero, false))
+                {
+                    WaitForSingleObject(frameTimer, INFINITE);
+                    return;
+                }
+            }
+            Thread.Sleep(Math.Max(1, (int)ms));
         }
 
         private void ProcessEngine(DeviceEngine engine, long currentMs, bool isGame)
